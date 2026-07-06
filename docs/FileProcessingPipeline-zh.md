@@ -181,7 +181,7 @@ LightRAG 在本地会缓存 `mineru` 和 `docling` 引擎的解析结果。重�
 
 #### 使用 Native 文件解析引擎
 
-`native` 是 LightRAG 内置的结构化内容抽取引擎，**纯本地运行**：不依赖 MinerU / Docling 等外部服务，抽取阶段也不调用 VLM，开箱即用无需任何部署。运行依赖仅 `python-docx` + `defusedxml`（必备）；其中 markdown 路径的 SVG 栅格化额外依赖**可选**的 `cairosvg`（缺失时跳过该 SVG 并记 warning，不影响其余内容）。
+`native` 是 LightRAG 内置的结构化内容抽取引擎，**纯本地运行**：不依赖 MinerU / Docling 等外部服务，抽取阶段也不调用 VLM，开箱即用无需任何部署。运行依赖仅 `python-docx` + `defusedxml`（必备）；其中 markdown 路径的 SVG 栅格化额外依赖**可选**的 `cairosvg`（缺失时跳过该 SVG 并记 warning，不影响其余内容）。为 docx 启用可选的 `smart_heading` 引擎参数时，额外需要**可选**的 `spacy` 运行时及钉定版本的 `zh_core_web_sm` / `en_core_web_sm` 模型（`pip install lightrag-hku[smart-heading]` + `lightrag-download-cache --spacy`）；从不启用该参数的部署无需这些依赖，另外 smart_heading 路径会在解析阶段调用 EXTRACT 角色 LLM。
 
 支持后缀：`docx` / `md` / `textpack`。启用方式：
 

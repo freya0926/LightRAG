@@ -181,7 +181,7 @@ LightRAG caches the parsing results of the `mineru` and `docling` engines locall
 
 #### Using the Native File Parsing Engine
 
-`native` is LightRAG's built-in structured content extractor that runs **fully locally**: it does not depend on external services such as MinerU / Docling, the extraction stage never calls a VLM, and it works out of the box with no deployment. Its runtime dependencies are only `python-docx` + `defusedxml` (required); the markdown path additionally relies on the **optional** `cairosvg` for SVG rasterization (when missing, the SVG is skipped with a warning and the rest of the content is unaffected).
+`native` is LightRAG's built-in structured content extractor that runs **fully locally**: it does not depend on external services such as MinerU / Docling, the extraction stage never calls a VLM, and it works out of the box with no deployment. Its runtime dependencies are only `python-docx` + `defusedxml` (required); the markdown path additionally relies on the **optional** `cairosvg` for SVG rasterization (when missing, the SVG is skipped with a warning and the rest of the content is unaffected). Enabling the opt-in `smart_heading` engine parameter for docx additionally requires the **optional** `spacy` runtime plus its pinned `zh_core_web_sm` / `en_core_web_sm` models (`pip install lightrag-hku[smart-heading]` + `lightrag-download-cache --spacy`); deployments that never enable it need none of these, and the smart_heading path also calls the EXTRACT-role LLM during parsing.
 
 Supported extensions: `docx` / `md` / `textpack`. How to enable:
 

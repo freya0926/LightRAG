@@ -103,6 +103,14 @@ api = [
     "langchain-experimental>=0.3.2,<1",  # >=0.3.2: SemanticChunker gained min_chunk_size
 ]
 
+# Optional NLP stack for the native docx smart_heading engine parameter
+# (sentence/NER heuristics). Models are separate wheels pinned in
+# requirements-offline-smart-heading.txt and downloadable via
+# `lightrag-download-cache --spacy`.
+smart-heading = [
+    "spacy>=3.8,<4",
+]
+
 # Offline deployment dependencies (layered design for flexibility)
 offline-storage = [
     # Storage backend dependencies

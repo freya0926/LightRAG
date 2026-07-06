@@ -12,6 +12,7 @@ If you deploy LightRAG using Docker, there is no need to refer to this document,
 - [Quick Start](#quick-start)
 - [Layered Dependencies](#layered-dependencies)
 - [Tiktoken Cache Management](#tiktoken-cache-management)
+- [spaCy Models for Native docx smart_heading (Optional)](#spacy-models-for-native-docx-smart_heading-optional)
 - [Complete Offline Deployment Workflow](#complete-offline-deployment-workflow)
 - [Troubleshooting](#troubleshooting)
 
@@ -152,6 +153,40 @@ source ~/.bashrc
 
 # Option 3: Copy to default location
 cp -r /path/to/tiktoken_cache ~/.tiktoken_cache/
+```
+
+## spaCy Models for Native docx smart_heading (Optional)
+
+The native docx parser's opt-in `smart_heading` engine parameter uses spaCy for
+sentence/NER heuristics. Deployments that never enable `smart_heading` do NOT
+need any of this — the dependency is loaded lazily only when a document is
+parsed with `smart_heading=true`, and a missing model raises a hard error at
+that point (never silently degrades).
+
+The two language models are pinned to an exact version (`zh_core_web_sm` /
+`en_core_web_sm` 3.8.0) because smart_heading promises deterministic re-parse
+results; a model version drift would silently change its decisions.
+
+### Prepare in Online Environment
+
+```bash
+# spaCy runtime
+pip install lightrag-hku[smart-heading]
+# or: pip install -r requirements-offline-smart-heading.txt (runtime + models)
+
+# Download the pinned model wheels for transfer (to ./spacy_models by default)
+lightrag-download-cache --spacy --spacy-dir ./spacy_models
+
+# Or install them straight into the current environment
+lightrag-download-cache --spacy --spacy-install
+```
+
+### Install in Offline Environment
+
+```bash
+pip install --no-index --find-links=./packages -r requirements-offline-smart-heading.txt
+# or, with wheels downloaded via lightrag-download-cache --spacy:
+pip install --no-index --find-links=./spacy_models zh_core_web_sm en_core_web_sm
 ```
 
 ## Complete Offline Deployment Workflow
