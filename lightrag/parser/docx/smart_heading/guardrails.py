@@ -302,7 +302,13 @@ def verify_baseline_heading_retention(
     decisions: Sequence[Any],
     *,
     demotion_rules: frozenset[str] = frozenset(
-        {"strong_body_demoted", "clamp_gt9_demoted"}
+        {
+            "strong_body_demoted",
+            "clamp_gt9_demoted",
+            "toc_removed",
+            "title_block_member",
+            "merged_absorbed",
+        }
     ),
 ) -> list[int]:
     """I2: the smart heading set must cover every baseline (outlineLvl)

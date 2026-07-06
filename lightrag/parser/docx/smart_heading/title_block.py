@@ -160,6 +160,7 @@ def find_title_block_candidates(
     strong_body: Callable[[str], str | None] | None = None,
     numbering_veto: Callable[[Any, str], str | None] | None = None,
     warnings: dict | None = None,
+    skip_indices: set[int] = frozenset(),
 ) -> list[TitleBlockCandidate]:
     """Find multi-paragraph windows and single-paragraph title candidates.
 
@@ -175,7 +176,9 @@ def find_title_block_candidates(
         "DOCX_SMART_SINGLE_TITLE_LLM_MAX", DEFAULT_DOCX_SMART_SINGLE_TITLE_LLM_MAX
     )
 
-    para_indices = [i for i, r in enumerate(records) if r.kind == "para"]
+    para_indices = [
+        i for i, r in enumerate(records) if r.kind == "para" and i not in skip_indices
+    ]
     strong_cache: dict[int, str | None] = {}
 
     def _is_strong(idx: int) -> bool:
@@ -202,7 +205,13 @@ def find_title_block_candidates(
     n = len(records)
     while i < n:
         rec = records[i]
-        if rec.kind != "para" or _is_strong(i) or rec.is_toc_field or rec.is_toc_link:
+        if (
+            rec.kind != "para"
+            or i in skip_indices
+            or _is_strong(i)
+            or rec.is_toc_field
+            or rec.is_toc_link
+        ):
             i += 1
             continue
         # Grow the window: consecutive paragraphs without strong-body
@@ -216,7 +225,13 @@ def find_title_block_candidates(
             if r.kind == "empty_para":
                 j += 1
                 continue
-            if r.kind != "para" or r.is_toc_field or r.is_toc_link or _is_strong(j):
+            if (
+                r.kind != "para"
+                or j in skip_indices
+                or r.is_toc_field
+                or r.is_toc_link
+                or _is_strong(j)
+            ):
                 break
             window_paras.append(j)
             j += 1

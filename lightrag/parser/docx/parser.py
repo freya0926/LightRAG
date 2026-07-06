@@ -72,6 +72,20 @@ class NativeDocxParser(NativeParserBase):
             parse_metadata=metadata,
             smart_heading_runtime=runtime,
         )
+        # Full smart-heading audit artifact: sits beside blocks.jsonl (the
+        # clean_parsed_dir=False write keeps it), deliberately timestamp-free
+        # so repeated parses stay byte-identical (I4). Popped from metadata —
+        # it is not IR-builder input.
+        smart_audit = metadata.pop("smart_audit", None)
+        if smart_audit is not None:
+            import json
+
+            audit_path = parsed_dir / f"{base_name}.smart_audit.json"
+            audit_path.write_text(
+                json.dumps(smart_audit, ensure_ascii=False, indent=2, sort_keys=True)
+                + "\n",
+                encoding="utf-8",
+            )
         return blocks, warnings, metadata
 
     def build_ir(
@@ -104,5 +118,11 @@ class NativeDocxParser(NativeParserBase):
                 source.name,
                 missing,
             )
-            return {"missing_paraid_count": missing}
-        return None
+        # Smart-heading runs surface their full compact summary (breaker
+        # trips, TOC removals, demotion counts, …); the smart-off path keeps
+        # its historical missing-paraId-only shape.
+        smart_active = any(k.startswith(("smart_", "title_block_")) for k in warnings)
+        if smart_active:
+            relevant = {k: v for k, v in warnings.items() if v}
+            return relevant or None
+        return {"missing_paraid_count": missing} if missing > 0 else None

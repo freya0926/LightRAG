@@ -1094,4 +1094,238 @@ def extract_docx_blocks(
         style_attributes=style_attributes,
     )
 
-    return _assemble_blocks_legacy(records, parse_warnings, parse_metadata)
+    if not smart_enabled:
+        return _assemble_blocks_legacy(records, parse_warnings, parse_metadata)
+
+    # --- smart path (§2.2 pipeline + §2.3 landing guardrails) ---------------
+    from lightrag.parser.docx.smart_heading import guardrails as _guards
+    from lightrag.parser.docx.smart_heading.heading_flow import run_smart_heading
+
+    warnings_sink = parse_warnings if parse_warnings is not None else {}
+    llm_judge = getattr(smart_heading_runtime, "llm_invoke", None)
+
+    smart_result = run_smart_heading(
+        records, llm_judge=llm_judge, warnings=warnings_sink
+    )
+    if smart_result is None:
+        # CB4 whole-document gate: too short for smart — baseline output,
+        # zero LLM calls, TOC untouched.
+        warnings_sink["smart_skipped_short_document"] = 1
+        return _assemble_blocks_legacy(records, parse_warnings, parse_metadata)
+
+    smart_blocks = _assemble_blocks_smart(
+        records, smart_result, parse_warnings, parse_metadata
+    )
+
+    # Landing guardrails: any violation abandons the smart output for THIS
+    # document and re-runs the baseline assembly (§2.3.2). The shadow
+    # baseline is synthesized from the SAME pass1 records in memory — no
+    # extra IO, no re-parse.
+    shadow_meta: dict = {}
+    baseline_blocks = _assemble_blocks_legacy(records, None, shadow_meta)
+    all_decisions = list(smart_result.decisions.values())
+    i1_missing = _guards.verify_content_preservation(
+        records, smart_blocks, toc_indices=smart_result.toc_indices
+    )
+    i2_violations = _guards.verify_baseline_heading_retention(records, all_decisions)
+    i3_violations = _guards.verify_anchor_semantics(all_decisions)
+    length_ok = _guards.smart_output_length_ok(smart_blocks, baseline_blocks)
+    if i1_missing or i2_violations or i3_violations or not length_ok:
+        print(
+            "ERROR: smart_heading guardrail violation "
+            f"(I1 missing={len(i1_missing)}, I2={i2_violations}, "
+            f"I3={i3_violations}, length_ok={length_ok}); "
+            "falling back to baseline output for this document.",
+            file=sys.stderr,
+        )
+        warnings_sink["smart_fallback_baseline"] = 1
+        if parse_metadata is not None:
+            parse_metadata.pop("first_heading", None)
+        return _assemble_blocks_legacy(records, parse_warnings, parse_metadata)
+
+    audit = dict(smart_result.audit)
+    audit["shadow_diff"] = _guards.shadow_baseline_diff(smart_blocks, baseline_blocks)
+    audit["fallback_sub_documents"] = smart_result.fallback_sub_docs
+    if parse_metadata is not None:
+        parse_metadata["smart_audit"] = audit
+    return smart_blocks
+
+
+def _truncate_title_heading(heading: str, para_id) -> str:
+    """Cap a compound title-block heading at MAX_HEADING_LENGTH by shedding
+    components tail-first: the ``(...)`` metadata group goes first, then the
+    subtitle/doc-number segments, and the main title survives (hard-truncated
+    only as the last resort)."""
+    if len(heading) <= MAX_HEADING_LENGTH:
+        return heading
+    import re as _re
+
+    no_meta = _re.sub(r"\([^()]*\)\s*$", "", heading).rstrip()
+    if len(no_meta) <= MAX_HEADING_LENGTH:
+        return no_meta
+    parts = no_meta.split(" — ")
+    while len(parts) > 1:
+        parts.pop()
+        candidate = " — ".join(parts)
+        if len(candidate) <= MAX_HEADING_LENGTH:
+            return candidate
+    return truncate_heading(parts[0], para_id)
+
+
+def _assemble_blocks_smart(
+    records: list,
+    smart_result,
+    parse_warnings: dict | None,
+    parse_metadata: dict | None,
+) -> list:
+    """Smart (pass3) assembly: rebuild blocks from records + HeadingDecisions.
+
+    Same state machine as the legacy assembler; the differences are exactly
+    the smart products — TOC paragraphs are dropped, title blocks land as
+    standalone level-0 blocks flagged ``is_title_block``, heading/level come
+    from the decisions (merged texts, demotions to ``full_text_raw``), and
+    ``parent_headings`` chains rebuild naturally from the final levels.
+    """
+    decisions = smart_result.decisions
+    toc_indices = smart_result.toc_indices
+
+    blocks: list = []
+    current_heading = "Preface/Uncategorized"
+    current_heading_level = 1
+    current_heading_stack: dict[int, str] = {}
+    current_parent_headings: list = []
+    current_paragraphs: list = []
+    first_heading_recorded = False
+
+    if smart_result.doc_title and parse_metadata is not None:
+        parse_metadata["first_heading"] = smart_result.doc_title
+        first_heading_recorded = True
+
+    def _flush():
+        nonlocal current_paragraphs
+        if current_paragraphs:
+            _flush_current_block(
+                blocks,
+                current_heading,
+                current_paragraphs,
+                current_parent_headings,
+                current_heading_level,
+            )
+            current_paragraphs = []
+
+    for i, rec in enumerate(records):
+        if i in toc_indices:
+            continue
+        if rec.kind in ("empty_para", "empty_table", "section_break"):
+            continue
+        if rec.kind == "table":
+            current_paragraphs.append(
+                {
+                    "text": rec.text,
+                    "para_id": rec.para_id,
+                    "para_id_end": rec.para_id_end,
+                    "is_table": True,
+                    "_table_header": rec.table_header_rows,
+                }
+            )
+            continue
+
+        d = decisions.get(i)
+        if d is not None and d.absorbed:
+            continue  # text already merged into a preceding heading
+        if d is not None and d.is_title_block and i == d.member_indices[0]:
+            heading_full = _truncate_title_heading(
+                d.composed_heading or d.text, rec.para_id
+            )
+            _flush()
+            member_paras = [
+                {
+                    "text": records[m].text,
+                    "para_id": records[m].para_id,
+                    "is_table": False,
+                }
+                for m in d.member_indices
+                if records[m].kind == "para"
+            ]
+            blocks.append(
+                {
+                    **_build_unsplit_block(heading_full, member_paras, [], 0),
+                    "is_title_block": True,
+                }
+            )
+            main_title = d.title_parts[0] if d.title_parts else heading_full
+            current_heading = main_title
+            current_heading_level = 0
+            current_parent_headings = []
+            current_heading_stack = {0: main_title}
+            if not first_heading_recorded:
+                if parse_metadata is not None:
+                    parse_metadata["first_heading"] = main_title
+                first_heading_recorded = True
+            continue
+        if d is not None and d.is_title_block and i in d.member_indices:
+            continue  # non-lead member, already emitted with the block
+
+        if d is not None and d.is_heading:
+            level = max(1, int(d.level or 1))
+            heading_para_id = rec.para_id
+            truncated_text = truncate_heading(d.text, heading_para_id)
+            clean_heading_text = strip_heading_markdown_prefix(truncated_text)
+
+            if not first_heading_recorded:
+                if parse_metadata is not None:
+                    parse_metadata["first_heading"] = clean_heading_text
+                first_heading_recorded = True
+
+            _flush()
+            current_paragraphs.append(
+                {
+                    "text": render_heading_line(level, truncated_text),
+                    "para_id": heading_para_id,
+                    "is_table": False,
+                }
+            )
+            current_heading = clean_heading_text
+            current_heading_level = level
+            current_parent_headings = [
+                current_heading_stack[lvl]
+                for lvl in sorted(current_heading_stack.keys())
+                if lvl < level
+            ]
+            current_heading_stack = {
+                k: v for k, v in current_heading_stack.items() if k < level
+            }
+            current_heading_stack[level] = clean_heading_text
+
+            if rec.demoted_body_text and not d.use_raw_text:
+                current_paragraphs.append(
+                    {
+                        "text": rec.demoted_body_text,
+                        "para_id": heading_para_id,
+                        "is_table": False,
+                    }
+                )
+        else:
+            if d is not None and d.use_raw_text and rec.full_text_raw:
+                current_paragraphs.append(
+                    {
+                        "text": rec.full_text_raw,
+                        "para_id": rec.para_id,
+                        "is_table": False,
+                    }
+                )
+            else:
+                current_paragraphs.append(
+                    {"text": rec.text, "para_id": rec.para_id, "is_table": False}
+                )
+                if rec.demoted_body_text:
+                    current_paragraphs.append(
+                        {
+                            "text": rec.demoted_body_text,
+                            "para_id": rec.para_id,
+                            "is_table": False,
+                        }
+                    )
+
+    _flush()
+    return blocks

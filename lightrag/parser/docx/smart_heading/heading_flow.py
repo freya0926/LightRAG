@@ -80,9 +80,11 @@ class HeadingDecision:
     anchored: bool = False  # outline-locked (set by §2.2.6)
     pre_anchor_level: int | None = None  # level before round-1 anchoring
     is_title_block: bool = False
+    composed_heading: str | None = None  # title block: the compound heading
     title_parts: tuple[str, ...] = ()
     member_indices: tuple[int, ...] = ()
     use_raw_text: bool = False
+    absorbed: bool = False  # merged into a preceding heading (§2.2.7)
     rule_trail: list[str] = field(default_factory=list)
 
     def note(self, rule: str) -> None:
@@ -190,8 +192,14 @@ def gate_candidates(
     caption_veto: Callable[[str], str | None] | None = None,
     warnings: dict | None = None,
     force_low_confidence: bool = False,
+    llm_heading_grants: set[int] = frozenset(),
 ) -> GateResult:
-    """§2.2.5 step 1 over one sub-document (``indices`` into ``records``)."""
+    """§2.2.5 step 1 over one sub-document (``indices`` into ``records``).
+
+    ``llm_heading_grants`` are record indices the title-block LLM classified
+    as plain headings — identity only, admitted as candidates but leveled by
+    the same downstream flow and still subject to strong-body demotion.
+    """
     strong_body = strong_body or guardrails.strong_body_reason
     numbering_veto = numbering_veto or guardrails.numbering_homophone_reason
     caption_veto = caption_veto or guardrails.caption_prefix_reason
@@ -329,6 +337,8 @@ def gate_candidates(
 
         if rec.outline_level is not None:
             rule = "outline"
+        elif i in llm_heading_grants:
+            rule = "llm_grant"
         elif fs is None or size is None:
             rule = None
         elif high_conf:
@@ -738,6 +748,8 @@ def _collect_series_group(
     min_level = head.level if head.level is not None else 1
     for pos in range(start_pos + 1, len(decisions)):
         d = decisions[pos]
+        if not d.is_heading:
+            continue  # demoted/absorbed members are transparent
         if d.is_title_block or d.level == 0:
             break
         if d.numbering is not None and d.numbering.series_key() == key:
@@ -776,7 +788,13 @@ def align_numbering_series(
     pos = 0
     while pos < len(decisions):
         d = decisions[pos]
-        if d.numbering is None or pos in aligned or d.level is None or d.is_title_block:
+        if (
+            d.numbering is None
+            or pos in aligned
+            or d.level is None
+            or d.is_title_block
+            or not d.is_heading
+        ):
             pos += 1
             continue
         group = _collect_series_group(decisions, pos)
@@ -816,7 +834,7 @@ def _all_series_groups(decisions: list[HeadingDecision]) -> list[list[int]]:
     seen: set[int] = set()
     groups: list[list[int]] = []
     for pos, d in enumerate(decisions):
-        if d.numbering is None or pos in seen or d.is_title_block:
+        if d.numbering is None or pos in seen or d.is_title_block or not d.is_heading:
             continue
         group = _collect_series_group(decisions, pos)
         seen.update(group)
@@ -1390,3 +1408,253 @@ def clamp_deep_levels(
                 warnings["smart_clamp_demotions"] = (
                     warnings.get("smart_clamp_demotions", 0) + 1
                 )
+
+
+# ---------------------------------------------------------------------------
+# whole-document orchestration
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SmartHeadingResult:
+    """Per-record decisions plus document-level artifacts for assembly."""
+
+    decisions: dict[int, HeadingDecision]
+    toc_indices: set[int]
+    doc_title: str | None
+    audit: dict
+    fallback_sub_docs: int = 0
+
+
+def _estimate_record_tokens(records: Sequence[Any], indices: Sequence[int]) -> int:
+    from .title_block import _estimate_tokens
+
+    return sum(
+        _estimate_tokens(records[i].text)
+        for i in indices
+        if records[i].kind == "para" and records[i].text
+    )
+
+
+def _outline_only_decisions(
+    records: Sequence[Any], indices: Sequence[int]
+) -> list[HeadingDecision]:
+    """Sub-document fallback: internal levels revert to outlineLvl-only
+    (the baseline rule); global actions (title blocks, TOC removal,
+    doc_title) are NOT undone (§3.4 mixed-output rules)."""
+    out = []
+    for i in indices:
+        rec = records[i]
+        if rec.kind == "para" and rec.outline_level is not None:
+            d = HeadingDecision(
+                record_index=i,
+                text=rec.text,
+                is_heading=True,
+                level=rec.outline_level + 1,
+                outline_level=rec.outline_level,
+            )
+            d.note("subdoc_fallback_outline_only")
+            out.append(d)
+    return out
+
+
+def run_smart_heading(
+    records: Sequence[Any],
+    *,
+    llm_judge: Any,
+    warnings: dict,
+    strong_body: Callable[[str], str | None] | None = None,
+    numbering_veto: Callable[[Any, str], str | None] | None = None,
+    caption_veto: Callable[[str], str | None] | None = None,
+) -> SmartHeadingResult | None:
+    """Run the full §2.2 pipeline over one document's records.
+
+    Returns ``None`` when the CB4 whole-document gate rejects (too short:
+    smart is skipped BEFORE any title-block work, zero LLM calls, output is
+    the untouched baseline — TOC removal included in the skip). Otherwise a
+    :class:`SmartHeadingResult`; per-sub-document breaker trips fall back to
+    outlineLvl-only levels for that sub-document only.
+    """
+    from lightrag.constants import DEFAULT_DOCX_SMART_MIN_TOKENS
+
+    from . import guardrails as g
+    from . import title_block as tb
+
+    min_tokens = int(
+        os.getenv("DOCX_SMART_MIN_TOKENS", "") or DEFAULT_DOCX_SMART_MIN_TOKENS
+    )
+
+    audit: dict[str, Any] = {"sub_documents": [], "rule_events": []}
+
+    # Whole-document TOC judgment feeds BOTH the CB4 counting scope and the
+    # smart output removal set (§2.3.3: the token count excludes TOC lines
+    # so a long-TOC + short-body doc takes the same short path).
+    toc_indices = g.detect_toc_records(records, warnings=warnings)
+    audit["toc_removed"] = g.toc_audit_entries(records, toc_indices)
+
+    body_indices = [
+        i
+        for i in range(len(records))
+        if records[i].kind == "para" and i not in toc_indices
+    ]
+    if _estimate_record_tokens(records, body_indices) < min_tokens:
+        return None  # CB4 whole-document gate — smart never ran
+
+    # --- title blocks -------------------------------------------------------
+    fs_mean = weighted_mean_size(records, body_indices)
+    candidates = tb.find_title_block_candidates(
+        records,
+        fs_base_mean_pt=fs_mean,
+        strong_body=strong_body,
+        numbering_veto=numbering_veto,
+        warnings=warnings,
+        skip_indices=toc_indices,
+    )
+    decisions: dict[int, HeadingDecision] = {}
+    llm_grants: set[int] = set()
+    title_starts: list[int] = []
+    doc_title: str | None = None
+    for cand in candidates:
+        verdict = tb.judge_title_block(cand, records, llm_judge, warnings=warnings)
+        if verdict.is_title_block:
+            heading = tb.compose_title_heading(verdict)
+            main_pos = verdict.member_indices[0]
+            d = HeadingDecision(
+                record_index=main_pos,
+                text=records[main_pos].text,
+                is_heading=True,
+                is_title_block=True,
+                level=0,
+                composed_heading=heading,
+                title_parts=tuple(
+                    p
+                    for p in (
+                        verdict.main_title,
+                        verdict.sub_title,
+                        verdict.doc_number,
+                        verdict.classification,
+                        verdict.publisher,
+                        verdict.date,
+                    )
+                    if p
+                ),
+                member_indices=verdict.member_indices,
+            )
+            d.note(f"title_block:{cand.trigger}")
+            decisions[main_pos] = d
+            title_starts.append(main_pos)
+            if doc_title is None:
+                doc_title = verdict.main_title
+        else:
+            llm_grants.update(verdict.heading_indices)
+
+    title_members: set[int] = set()
+    for pos in title_starts:
+        title_members.update(decisions[pos].member_indices)
+
+    # --- sub-documents ------------------------------------------------------
+    bounds = [0] + sorted(title_starts) + [len(records)]
+    seen_start: set[int] = set()
+    spans: list[tuple[int, int]] = []
+    for k in range(len(bounds) - 1):
+        start, end = bounds[k], bounds[k + 1]
+        if start in seen_start or start >= end:
+            continue
+        seen_start.add(start)
+        spans.append((start, end))
+
+    fallback_subs = 0
+    for start, end in spans:
+        sub_indices = [
+            i
+            for i in range(start, end)
+            if records[i].kind == "para"
+            and i not in toc_indices
+            and i not in title_members
+        ]
+        if not sub_indices:
+            continue
+        sub_audit: dict[str, Any] = {"range": [start, end]}
+        audit["sub_documents"].append(sub_audit)
+
+        baseline_headings = sum(
+            1 for i in sub_indices if records[i].outline_level is not None
+        )
+        baseline_density = baseline_headings / len(sub_indices)
+
+        if _estimate_record_tokens(records, sub_indices) < min_tokens:
+            sub_audit["fallback"] = "cb4_short_subdoc"
+            fallback_subs += 1
+            for d in _outline_only_decisions(records, sub_indices):
+                decisions[d.record_index] = d
+            continue
+
+        fs = document_fs_base(records, sub_indices)
+        sub_audit["fs_base"] = fs.size_pt
+        sub_audit["fs_confidence_high"] = fs.confidence_high
+        sub_audit["fs_dominant_ratio"] = round(fs.dominant_ratio, 4)
+
+        gate = gate_with_cb1(
+            records,
+            sub_indices,
+            fs_base=fs,
+            baseline_density=baseline_density,
+            warnings=warnings,
+            strong_body=strong_body,
+            numbering_veto=numbering_veto,
+            caption_veto=caption_veto,
+            llm_heading_grants=llm_grants,
+        )
+        if gate.cb1_tripped:
+            sub_audit["fallback"] = "cb1_density"
+            fallback_subs += 1
+            for d in _outline_only_decisions(records, sub_indices):
+                decisions[d.record_index] = d
+            continue
+
+        ds = gate.decisions
+        assign_levels_by_size(ds)
+        backfill_top_level(ds, warnings=warnings)
+        align_numbering_series(ds)
+        anchor_outline_levels(ds, warnings=warnings)
+        ds = merge_split_headings(ds, records, warnings=warnings)
+        demote_strong_body_headings(ds, strong_body=strong_body, warnings=warnings)
+        skeleton_audit = correct_numbering_skeleton(ds, warnings=warnings)
+        if skeleton_audit:
+            audit["rule_events"].extend(skeleton_audit)
+        align_numbering_series(ds, skip_anchored=True)  # §2.2.8 smoothing
+        clamp_deep_levels(ds, warnings=warnings)
+
+        sub_audit["headings"] = sum(1 for d in ds if d.is_heading)
+        for d in ds:
+            decisions[d.record_index] = d
+            # Absorbed merge members: mark trailing member records so the
+            # assembler skips their standalone output.
+            if d.member_indices and not d.is_title_block:
+                for m in d.member_indices[1:]:
+                    absorbed = HeadingDecision(record_index=m, text="", absorbed=True)
+                    absorbed.note("merged_absorbed")
+                    decisions[m] = absorbed
+
+    # Sentinel decisions so the I2 retention check can tell a rule-tagged
+    # absence from a silent drop: TOC-removed and title-block-member
+    # paragraphs are legitimate non-headings.
+    for i in toc_indices:
+        if i not in decisions:
+            sentinel = HeadingDecision(record_index=i, text="")
+            sentinel.note("toc_removed")
+            decisions[i] = sentinel
+    for pos in title_starts:
+        for m in decisions[pos].member_indices:
+            if m not in decisions:
+                sentinel = HeadingDecision(record_index=m, text="")
+                sentinel.note("title_block_member")
+                decisions[m] = sentinel
+
+    return SmartHeadingResult(
+        decisions=decisions,
+        toc_indices=toc_indices,
+        doc_title=doc_title,
+        audit=audit,
+        fallback_sub_docs=fallback_subs,
+    )
