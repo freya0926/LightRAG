@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Sequence
+from typing import Any
 
 from lightrag.constants import (
     DEFAULT_DOCX_SMART_CAPTION_PREFIXES,
     DEFAULT_DOCX_SMART_ENNUM_BLACKLIST,
     DEFAULT_DOCX_SMART_HEADING_MAX_CHARS,
+    DEFAULT_DOCX_SMART_TOC_MIN_LINES,
 )
 
 from . import nlp
@@ -164,3 +167,217 @@ def caption_prefix_reason(text: str) -> str | None:
         if re.match(r"^[0-9０-９一二三四五六七八九十]+([-.–][0-9]+)*", after):
             return "caption_prefix"
     return None
+
+
+# ---------------------------------------------------------------------------
+# Landing guardrails: canonicalization, I1/I2/I3 machine checks, TOC (§2.3)
+# ---------------------------------------------------------------------------
+
+_HEADING_PREFIX_RE = re.compile(r"^#{1,6}\s*")
+# Dot leader: ≥3 ASCII/middle dots, or any run holding an ellipsis char
+# (one … renders as three dots; Chinese TOCs typically use ……).
+_TOC_DOT_LEADER_RE = re.compile(r"(?:…[.…·]*|[.·]{3,})\s*\d+\s*$")
+
+
+def canonicalize_paragraph_text(text: str) -> str:
+    """Whitespace-free, markdown-prefix-free canonical form (I1 comparisons).
+
+    ALL whitespace goes (the sidecar-backfill lesson: collapsing to single
+    spaces broke zero-width CJK splits), and a leading markdown ``#`` run is
+    stripped so rendered heading lines compare equal to their source
+    paragraphs. Placeholder tokens are left as-is — table/equation/drawing
+    payloads are covered by their own asset integrity checks, not I1.
+    """
+    stripped = _HEADING_PREFIX_RE.sub("", (text or "").strip())
+    return re.sub(r"\s+", "", stripped)
+
+
+def detect_toc_records(
+    records: Sequence[Any],
+    *,
+    warnings: dict | None = None,
+) -> set[int]:
+    """Two-channel TOC detection (§2.2.2): structural evidence (TOC field
+    instructions / _Toc bookmark links on the paragraph) plus the heuristic
+    channel — a run of ≥ DOCX_SMART_TOC_MIN_LINES consecutive standalone
+    lines ending in a dot leader + page number. An isolated single line is
+    never evidence. Returns the record indices to remove from smart output.
+    """
+    min_lines = _env_int("DOCX_SMART_TOC_MIN_LINES", DEFAULT_DOCX_SMART_TOC_MIN_LINES)
+    toc: set[int] = set()
+    for i, rec in enumerate(records):
+        if rec.kind == "para" and (rec.is_toc_field or rec.is_toc_link):
+            toc.add(i)
+
+    run: list[int] = []
+
+    def _flush_run() -> None:
+        nonlocal run
+        if len(run) >= min_lines:
+            toc.update(run)
+        run = []
+
+    for i, rec in enumerate(records):
+        if rec.kind == "empty_para":
+            continue  # blank lines do not break a leader run
+        if rec.kind == "para" and _TOC_DOT_LEADER_RE.search(rec.text.strip()):
+            run.append(i)
+        else:
+            _flush_run()
+    _flush_run()
+
+    if toc and warnings is not None:
+        warnings["smart_toc_removed_paragraphs"] = len(toc)
+    return toc
+
+
+def toc_audit_entries(records: Sequence[Any], toc_indices: set[int]) -> list[dict]:
+    """Audit rows for removed TOC paragraphs (count + text hash, §2.3.5)."""
+    import hashlib
+
+    entries = []
+    for i in sorted(toc_indices):
+        text = records[i].text or ""
+        entries.append(
+            {
+                "record_index": i,
+                "hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
+            }
+        )
+    return entries
+
+
+def verify_content_preservation(
+    records: Sequence[Any],
+    blocks: Sequence[dict],
+    *,
+    toc_indices: set[int] = frozenset(),
+) -> list[str]:
+    """I1 multiset check: every pass1-read paragraph's text must appear in
+    the union of the output blocks' content∪heading. Returns the canonical
+    forms that are MISSING (empty list = pass).
+
+    Exact line-level multiset matching first; leftovers get one merge/split
+    tolerance pass — a leftover source paragraph passes when its canonical
+    form is a substring of a leftover output line (covers §2.2.7 heading
+    merges and demoted oversize rebuilds). Only the TOC whitelist (indices
+    from the two-channel judgment) may be absent entirely.
+    """
+    source: list[str] = []
+    for i, rec in enumerate(records):
+        if rec.kind != "para" or i in toc_indices:
+            continue
+        for piece in (rec.text, rec.demoted_body_text):
+            if piece:
+                canon = canonicalize_paragraph_text(piece)
+                if canon:
+                    source.append(canon)
+
+    out_lines: dict[str, int] = {}
+    for block in blocks:
+        for line in (block.get("content") or "").split("\n"):
+            canon = canonicalize_paragraph_text(line)
+            if canon:
+                out_lines[canon] = out_lines.get(canon, 0) + 1
+
+    missing: list[str] = []
+    leftovers_src: list[str] = []
+    for canon in source:
+        count = out_lines.get(canon, 0)
+        if count > 0:
+            out_lines[canon] = count - 1
+        else:
+            leftovers_src.append(canon)
+
+    if leftovers_src:
+        leftover_out = [line for line, count in out_lines.items() if count > 0]
+        for canon in leftovers_src:
+            if not any(canon in line for line in leftover_out):
+                missing.append(canon)
+    return missing
+
+
+def verify_baseline_heading_retention(
+    records: Sequence[Any],
+    decisions: Sequence[Any],
+    *,
+    demotion_rules: frozenset[str] = frozenset(
+        {"strong_body_demoted", "clamp_gt9_demoted"}
+    ),
+) -> list[int]:
+    """I2: the smart heading set must cover every baseline (outlineLvl)
+    heading except explicit rule-tagged demotions. Returns violating record
+    indices (empty = pass). Table-cell paragraphs never become records, so
+    that exemption is structural.
+    """
+    by_record = {d.record_index: d for d in decisions}
+    violations: list[int] = []
+    for i, rec in enumerate(records):
+        if rec.kind != "para" or rec.outline_level is None:
+            continue
+        d = by_record.get(i)
+        if d is None:
+            violations.append(i)
+            continue
+        if d.is_heading or d.is_title_block:
+            continue
+        if not any(rule in demotion_rules for rule in d.rule_trail):
+            violations.append(i)
+    return violations
+
+
+def verify_anchor_semantics(decisions: Sequence[Any]) -> list[int]:
+    """I3 (decidable subset): a non-numbered anchored heading that survived
+    must sit exactly at outlineLvl+1; at most one level-0 root per
+    sub-document scope is asserted by construction (title blocks). Returns
+    violating record indices."""
+    violations: list[int] = []
+    for d in decisions:
+        if (
+            d.is_heading
+            and not d.is_title_block
+            and d.anchored
+            and d.numbering is None
+            and d.outline_level is not None
+            and d.level != d.outline_level + 1
+        ):
+            violations.append(d.record_index)
+    return violations
+
+
+def smart_output_length_ok(
+    smart_blocks: Sequence[dict],
+    baseline_blocks: Sequence[dict],
+    *,
+    min_ratio: float = 0.30,
+) -> bool:
+    """§2.3.6: smart content shorter than 30% of baseline → fall back."""
+    smart_len = sum(len(b.get("content") or "") for b in smart_blocks)
+    base_len = sum(len(b.get("content") or "") for b in baseline_blocks)
+    if base_len <= 0:
+        return True
+    return smart_len >= min_ratio * base_len
+
+
+def shadow_baseline_diff(
+    smart_blocks: Sequence[dict], baseline_blocks: Sequence[dict]
+) -> dict:
+    """Shadow A/B summary for metrics (§2.3.5): heading-count change, level
+    distribution change, and total content char delta."""
+
+    def _levels(blocks: Sequence[dict]) -> dict[int, int]:
+        out: dict[int, int] = {}
+        for b in blocks:
+            lv = int(b.get("level") or 0)
+            out[lv] = out.get(lv, 0) + 1
+        return out
+
+    smart_chars = sum(len(b.get("content") or "") for b in smart_blocks)
+    base_chars = sum(len(b.get("content") or "") for b in baseline_blocks)
+    return {
+        "heading_count_smart": len(smart_blocks),
+        "heading_count_baseline": len(baseline_blocks),
+        "level_distribution_smart": _levels(smart_blocks),
+        "level_distribution_baseline": _levels(baseline_blocks),
+        "content_char_delta": smart_chars - base_chars,
+    }
