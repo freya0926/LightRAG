@@ -15,17 +15,19 @@ subclasses implementing the same two hooks.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import shutil
 import threading
 import time
 from abc import abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from lightrag.constants import FULL_DOCS_FORMAT_LIGHTRAG
 from lightrag.parser.base import BaseParser, ParseContext, ParseResult
+from lightrag.utils import logger
 
 if TYPE_CHECKING:
     from lightrag.sidecar.ir import IRDoc
@@ -95,6 +97,62 @@ class NativeParserBase(BaseParser):
         """
         return False
 
+    def _build_llm_submit(
+        self, ctx: ParseContext
+    ) -> tuple[Callable[..., Coroutine[Any, Any, str]] | None, list]:
+        """Build the loop-side async LLM entry for the bridge.
+
+        Returns ``(submit, cache_keys_collector)``. ``submit`` is ``None``
+        when the rag stand-in has no LLM surface (debug CLI / golden tests
+        without injection) — the algorithm layer hard-fails later only if it
+        actually needs the LLM (a short-document gate may skip it entirely).
+
+        Uses the EXTRACT role func under the dedicated ``smartheading`` cache
+        namespace: title-block judgment is its own semantics, and hits must
+        never collide with entity-extraction prompts. Collected cache keys
+        exist solely so ``adelete_by_doc_id(delete_llm_cache=True)`` can
+        purge parse-stage LLM cache (there is no chunk to carry an
+        ``llm_cache_list`` at parse time).
+        """
+        rag = ctx.rag
+        build_config = getattr(rag, "_build_global_config", None)
+        if build_config is None:
+            return None, []
+        global_config = build_config()
+        llm_func = (global_config.get("role_llm_funcs") or {}).get("extract")
+        if llm_func is None:
+            return None, []
+
+        from lightrag.utils import get_llm_cache_identity, use_llm_func_with_cache
+
+        if not global_config.get("enable_llm_cache_for_entity_extract", True):
+            # I4 (deterministic re-parse) relies on LLM cache hits; without
+            # them repeated parses may differ. Documented waiver, not an error.
+            logger.warning(
+                "[%s] enable_llm_cache_for_entity_extract is off: smart_heading "
+                "LLM judgments will not be cached, so repeated parses of the "
+                "same file may produce different results (I4 waiver)",
+                self.engine_name,
+            )
+
+        identity = get_llm_cache_identity(global_config, "extract")
+        llm_response_cache = getattr(rag, "llm_response_cache", None)
+        collector: list = []
+
+        async def _submit(prompt: str, *, system_prompt: str | None = None) -> str:
+            content, _timestamp = await use_llm_func_with_cache(
+                prompt,
+                llm_func,
+                llm_response_cache=llm_response_cache,
+                system_prompt=system_prompt,
+                cache_type="smartheading",
+                cache_keys_collector=collector,
+                llm_cache_identity=identity,
+            )
+            return content
+
+        return _submit, collector
+
     @abstractmethod
     def build_ir(
         self,
@@ -135,7 +193,29 @@ class NativeParserBase(BaseParser):
                 + "; ".join(decode_errs)
             )
         engine_params = engine_params or {}
-        runtime = NativeExtractRuntime(engine_params=engine_params)
+
+        # Per-parse cancel event, polled by the LLM bridge between waits. The
+        # rag-level shutdown event (when present) covers finalize_storages
+        # while an extract is still in flight.
+        cancel_event = threading.Event()
+        llm_invoke = None
+        smartheading_cache_keys: list = []
+        if self.wants_llm_bridge(engine_params):
+            submit, smartheading_cache_keys = self._build_llm_submit(ctx)
+            if submit is not None:
+                from lightrag.parser.llm_bridge import SyncLLMBridge
+
+                shutdown_event = getattr(ctx.rag, "_parser_shutdown_event", None)
+                llm_invoke = SyncLLMBridge(
+                    asyncio.get_running_loop(),
+                    submit,
+                    cancel_events=(cancel_event, shutdown_event),
+                )
+        runtime = NativeExtractRuntime(
+            engine_params=engine_params,
+            llm_invoke=llm_invoke,
+            cancel_event=cancel_event,
+        )
 
         rs = ctx.resolve(self.engine_name)
         source = rs.source_path
@@ -163,10 +243,29 @@ class NativeParserBase(BaseParser):
                 runtime=runtime,
             )
 
+        # Prefer the rag-owned parser executor (its pool size tracks
+        # max_parallel_parse_native and an LLM wait can hold a thread for
+        # seconds — the process-default to_thread pool must not be starved).
+        # Debug/golden rag stand-ins lack it and fall back to to_thread;
+        # copy_context() preserves the contextvars propagation to_thread does.
+        executor_getter = getattr(ctx.rag, "_get_parse_native_executor", None)
         try:
-            blocks, warnings, metadata = await asyncio.to_thread(_extract_sync)
+            if executor_getter is not None:
+                (
+                    blocks,
+                    warnings,
+                    metadata,
+                ) = await asyncio.get_running_loop().run_in_executor(
+                    executor_getter(), contextvars.copy_context().run, _extract_sync
+                )
+            else:
+                blocks, warnings, metadata = await asyncio.to_thread(_extract_sync)
         except BaseException:
-            # Roll back the pre-created (possibly partial) dirs on any failure.
+            # Unblock a bridge poller promptly (idempotent), THEN roll back
+            # the pre-created (possibly partial) dirs. The worker thread may
+            # briefly outlive the rmtree; the pre-clean at the next parse
+            # attempt sweeps any late writes.
+            cancel_event.set()
             if parsed_dir.exists():
                 shutil.rmtree(parsed_dir, ignore_errors=True)
             raise
@@ -220,4 +319,7 @@ class NativeParserBase(BaseParser):
             blocks_path=parsed_data["blocks_path"],
             parse_engine=self.engine_name,
             parse_warnings=parse_warnings,
+            smartheading_llm_cache_ids=(
+                list(dict.fromkeys(smartheading_cache_keys)) or None
+            ),
         )
