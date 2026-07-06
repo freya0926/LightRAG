@@ -5,8 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from collections.abc import Mapping
+
 from lightrag.constants import PARSER_ENGINE_NATIVE
-from lightrag.parser.native_base import NativeParserBase
+from lightrag.parser.native_base import NativeExtractRuntime, NativeParserBase
 from lightrag.utils import logger
 
 if TYPE_CHECKING:
@@ -34,8 +36,17 @@ class NativeDocxParser(NativeParserBase):
                 f"Native parser does not support pending file: {file_path}"
             )
 
+    def wants_llm_bridge(self, engine_params: Mapping[str, Any]) -> bool:
+        return bool(engine_params.get("smart_heading"))
+
     def extract(
-        self, source: Path, *, parsed_dir: Path, asset_dir: Path, base_name: str
+        self,
+        source: Path,
+        *,
+        parsed_dir: Path,
+        asset_dir: Path,
+        base_name: str,
+        runtime: NativeExtractRuntime | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
         """Extract heading-scoped DOCX blocks (sizing left to the chunker)."""
 

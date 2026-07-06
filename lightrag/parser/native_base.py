@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import threading
 import time
 from abc import abstractmethod
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +29,23 @@ from lightrag.parser.base import BaseParser, ParseContext, ParseResult
 
 if TYPE_CHECKING:
     from lightrag.sidecar.ir import IRDoc
+
+
+@dataclass(frozen=True)
+class NativeExtractRuntime:
+    """Per-parse runtime handed to :meth:`NativeParserBase.extract`.
+
+    Bundles the per-file state the async template resolves BEFORE entering the
+    worker thread: the decoded ``parse_engine`` params, an optional synchronous
+    LLM callable (built only when :meth:`NativeParserBase.wants_llm_bridge`
+    says the params need one), and the cancellation event the bridge polls.
+    The three travel together — a subclass that consumes none of them simply
+    ignores the argument.
+    """
+
+    engine_params: Mapping[str, Any] = field(default_factory=dict)
+    llm_invoke: Callable[..., str] | None = None
+    cancel_event: threading.Event | None = None
 
 
 class NativeParserBase(BaseParser):
@@ -47,15 +67,33 @@ class NativeParserBase(BaseParser):
 
     @abstractmethod
     def extract(
-        self, source: Path, *, parsed_dir: Path, asset_dir: Path, base_name: str
+        self,
+        source: Path,
+        *,
+        parsed_dir: Path,
+        asset_dir: Path,
+        base_name: str,
+        runtime: NativeExtractRuntime | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
         """Extract ``(blocks, warnings, metadata)`` (sync; runs in a thread).
 
         ``parsed_dir`` and ``asset_dir`` are pre-created by the template; the
         hook may write side artifacts (e.g. image bytes) into ``asset_dir``
         before :func:`write_sidecar` runs with ``clean_parsed_dir=False``.
+        ``runtime`` carries the decoded per-file engine params (and, when
+        those request it, a synchronous LLM bridge); engines without tunable
+        params ignore it.
         """
         ...
+
+    def wants_llm_bridge(self, engine_params: Mapping[str, Any]) -> bool:
+        """Whether these engine params require the synchronous LLM bridge.
+
+        The base stays engine-agnostic — only a concrete suffix implementation
+        knows which of its params imply LLM work (docx overrides this for
+        ``smart_heading``).
+        """
+        return False
 
     @abstractmethod
     def build_ir(
@@ -75,11 +113,29 @@ class NativeParserBase(BaseParser):
 
     # --- template ------------------------------------------------------------
     async def parse(self, ctx: ParseContext) -> ParseResult:
+        from lightrag.parser.routing import decode_parse_engine, encode_parse_engine
         from lightrag.sidecar import write_sidecar
         from lightrag.utils_pipeline import (
             make_lightrag_doc_content,
             sidecar_uri_for,
         )
+
+        # Per-file engine params ride the stored ``parse_engine`` directive
+        # (e.g. ``native(smart_heading=true)``). A malformed/corrupt directive
+        # fails this doc loudly rather than silently parsing with no params
+        # (same contract as the external engines).
+        _engine, engine_params, decode_errs = decode_parse_engine(
+            ctx.content_data.get("parse_engine")
+            if isinstance(ctx.content_data, dict)
+            else None
+        )
+        if decode_errs:
+            raise ValueError(
+                f"{self.engine_name}: invalid parse_engine for doc_id={ctx.doc_id}: "
+                + "; ".join(decode_errs)
+            )
+        engine_params = engine_params or {}
+        runtime = NativeExtractRuntime(engine_params=engine_params)
 
         rs = ctx.resolve(self.engine_name)
         source = rs.source_path
@@ -100,7 +156,11 @@ class NativeParserBase(BaseParser):
             parsed_dir.mkdir(parents=True, exist_ok=True)
             asset_dir.mkdir(parents=True, exist_ok=True)
             return self.extract(
-                source, parsed_dir=parsed_dir, asset_dir=asset_dir, base_name=base_name
+                source,
+                parsed_dir=parsed_dir,
+                asset_dir=asset_dir,
+                base_name=base_name,
+                runtime=runtime,
             )
 
         try:
@@ -141,7 +201,13 @@ class NativeParserBase(BaseParser):
                 "file_path": ctx.file_path,
                 "parse_format": FULL_DOCS_FORMAT_LIGHTRAG,
                 "sidecar_location": sidecar_uri_for(parsed_dir),
-                "parse_engine": self.engine_name,
+                # Re-encode the engine + params so the persisted directive keeps
+                # the per-file params (the `{**existing, **record}` merge in
+                # _persist_parsed_full_docs would otherwise revert it to the
+                # bare engine name). No params encodes back to the bare name.
+                "parse_engine": encode_parse_engine(
+                    self.engine_name, engine_params or None
+                ),
                 "update_time": int(time.time()),
             },
         )
