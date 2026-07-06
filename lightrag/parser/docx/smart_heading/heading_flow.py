@@ -76,6 +76,7 @@ class HeadingDecision:
     centered: bool = False
     all_bold: bool = False
     anchored: bool = False  # outline-locked (set by §2.2.6)
+    pre_anchor_level: int | None = None  # level before round-1 anchoring
     is_title_block: bool = False
     title_parts: tuple[str, ...] = ()
     member_indices: tuple[int, ...] = ()
@@ -84,6 +85,13 @@ class HeadingDecision:
 
     def note(self, rule: str) -> None:
         self.rule_trail.append(rule)
+
+    @property
+    def anchor_delta(self) -> int:
+        """Round-1 level shift (post - pre); 0 when not anchored."""
+        if not self.anchored or self.pre_anchor_level is None or self.level is None:
+            return 0
+        return self.level - self.pre_anchor_level
 
 
 # ---------------------------------------------------------------------------
@@ -794,3 +802,147 @@ def align_numbering_series(
             _shift_subtree(decisions, g, old, mode - old)
             member.note("series_align")
         pos += 1
+
+
+# ---------------------------------------------------------------------------
+# §2.2.6 — two-round physical-outline anchoring
+# ---------------------------------------------------------------------------
+
+
+def _all_series_groups(decisions: list[HeadingDecision]) -> list[list[int]]:
+    """All same-series open-interval groups, in first-member order."""
+    seen: set[int] = set()
+    groups: list[list[int]] = []
+    for pos, d in enumerate(decisions):
+        if d.numbering is None or pos in seen or d.is_title_block:
+            continue
+        group = _collect_series_group(decisions, pos)
+        seen.update(group)
+        groups.append(group)
+    return groups
+
+
+def anchor_outline_levels(
+    decisions: list[HeadingDecision], *, warnings: dict | None = None
+) -> bool:
+    """§2.2.6: re-anchor size-derived levels onto the physical outline.
+
+    Round 1 — non-numbered outlined headings snap to ``outlineLvl + 1``;
+    a numbered series with ≥1 outlined member snaps the WHOLE series to the
+    mode of its members' outline levels (ties toward the shallower level;
+    CB3 warns when fewer than half the members carry an outline but still
+    propagates). Anchored headings record their pre-anchor level.
+
+    Round 2 — every maximal run of unanchored headings between anchors is
+    adjusted: the leading anchor's shift is followed by its immediate
+    subtree (stopping at the first heading not deeper than the anchor's
+    new level); when the trailing anchor moved SHALLOWER (R2 < R1), the
+    remaining sub-window shifts with it — as a whole when it still holds
+    levels ≥ R1, else just enough (max(0, L0 - R2 + 1)) to close the gap.
+    A trailing anchor that moved deeper adjusts nothing. Levels floor at 1
+    (a floored shift records a compression warning). Every heading ends
+    the pass outline-locked.
+
+    Returns False (and changes nothing) when no heading carries an outline.
+    """
+    if not any(d.outline_level is not None and not d.is_title_block for d in decisions):
+        return False
+
+    # --- round 1 -----------------------------------------------------------
+    for d in decisions:
+        if d.is_title_block or d.numbering is not None:
+            continue
+        if d.outline_level is not None:
+            d.pre_anchor_level = d.level
+            d.level = d.outline_level + 1
+            d.anchored = True
+            d.note("anchor_outline_direct")
+
+    for group in _all_series_groups(decisions):
+        members = [decisions[p] for p in group]
+        outlined = [m for m in members if m.outline_level is not None]
+        if not outlined:
+            continue
+        weights: dict[int, int] = {}
+        for m in outlined:
+            lv = m.outline_level + 1
+            weights[lv] = weights.get(lv, 0) + 1
+        top = max(weights.values())
+        mode = min(lv for lv, w in weights.items() if w == top)
+        if len(outlined) * 2 < len(members):
+            if warnings is not None:
+                warnings["smart_cb3_low_outline_ratio"] = (
+                    warnings.get("smart_cb3_low_outline_ratio", 0) + 1
+                )
+            logger.warning(
+                "[smart_heading] CB3: only %d/%d members of a numbering "
+                "series carry a physical outline; propagating level %d anyway",
+                len(outlined),
+                len(members),
+                mode,
+            )
+        for m in members:
+            m.pre_anchor_level = m.level
+            m.level = mode
+            m.anchored = True
+            m.note("anchor_outline_series")
+
+    # --- round 2 -----------------------------------------------------------
+    def _floor_shift(d: HeadingDecision, delta: int) -> None:
+        new_level = d.level + delta
+        if new_level < 1:
+            new_level = 1
+            if warnings is not None:
+                warnings["smart_anchor_floor_compressions"] = (
+                    warnings.get("smart_anchor_floor_compressions", 0) + 1
+                )
+        d.level = new_level
+
+    seq = [d for d in decisions if not d.is_title_block and d.level is not None]
+    pos = 0
+    n = len(seq)
+    while pos < n:
+        if seq[pos].anchored:
+            pos += 1
+            continue
+        window_start = pos
+        window_end = pos
+        while window_end < n and not seq[window_end].anchored:
+            window_end += 1
+        window = seq[window_start:window_end]
+        front = seq[window_start - 1] if window_start > 0 else None
+        back = seq[window_end] if window_end < n else None
+
+        cut = 0  # boundary between follow-zone and the trailing sub-window
+        if front is not None and front.anchor_delta != 0:
+            delta = front.anchor_delta
+            for k, d in enumerate(window):
+                if d.level <= front.level:
+                    break
+                _floor_shift(d, delta)
+                d.note("anchor_follow_front")
+                cut = k + 1
+
+        sub = window[cut:]
+        if back is not None and sub:
+            r1 = (
+                back.pre_anchor_level
+                if back.pre_anchor_level is not None
+                else back.level
+            )
+            r2 = back.level
+            if r2 < r1:  # trailing anchor moved shallower
+                if any(d.level >= r1 for d in sub):
+                    delta = r2 - r1
+                else:
+                    deepest = max(d.level for d in sub)
+                    delta = -max(0, deepest - r2 + 1)
+                if delta:
+                    for d in sub:
+                        _floor_shift(d, delta)
+                        d.note("anchor_follow_back")
+
+        for d in window:
+            d.anchored = True
+        pos = window_end
+    return True
