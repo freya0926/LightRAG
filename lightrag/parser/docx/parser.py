@@ -70,6 +70,7 @@ class NativeDocxParser(NativeParserBase):
             drawing_context=ctx,
             parse_warnings=warnings,
             parse_metadata=metadata,
+            smart_heading_runtime=runtime,
         )
         return blocks, warnings, metadata
 

@@ -6,6 +6,7 @@ ABOUTME: Extracts automatic numbering, splits by headings, converts tables to JS
 
 import json
 import sys
+from dataclasses import dataclass
 
 try:
     from docx import Document
@@ -607,71 +608,85 @@ def _flush_current_block(
     blocks.append(_build_unsplit_block(heading, paragraphs, parent_headings, level))
 
 
-def extract_docx_blocks(
-    file_path: str,
-    drawing_context: DrawingExtractionContext = None,
-    parse_warnings: dict | None = None,
-    parse_metadata: dict | None = None,
+@dataclass
+class ParagraphRecord:
+    """Engine-neutral snapshot of one body element (spec §3.1 pass1).
+
+    The single read pass emits these; the assembly passes (legacy or smart)
+    consume them. Records hold only normalized feature fields — never lxml
+    node references — and are transient inside ``extract_docx_blocks``: they
+    are not persisted and never enter the IR.
+
+    The ``kind`` values ``empty_para`` / ``empty_table`` / ``section_break``
+    exist so the smart pass can see document-shape evidence (blank-line and
+    section boundaries) that the legacy assembler simply skips.
+    """
+
+    kind: str  # "para" | "table" | "empty_para" | "empty_table" | "section_break"
+    # --- fields the legacy (smart-off) assembler consumes -------------------
+    text: str = ""  # para: post-policy label+text; table: "<table>…</table>"
+    para_id: str | None = None
+    para_id_end: str | None = None  # table only
+    outline_level: int | None = None  # post-policy, 0-based
+    demoted_body_text: str | None = None  # oversize soft-break remainder
+    table_header_rows: list | None = None
+    ends_section: bool = False  # paragraph-level w:pPr/w:sectPr
+    # --- smart-heading features (populated only when smart is enabled) ------
+    full_text_raw: str | None = None  # pre-policy label+text (keeps "\n")
+    label: str = ""  # auto-numbering label, if any
+    outline_level_raw: int | None = None  # pre-policy outline level
+    style_id: str | None = None
+    font_size_pt: float | None = None  # char-weighted dominant (0.5pt grid)
+    first_line_font_size_pt: float | None = None  # before first soft break
+    all_bold: bool = False
+    alignment: str | None = None  # resolved w:jc or None
+    page_break_before: bool = False  # pageBreakBefore or w:br type="page"
+    is_toc_field: bool = False  # TOC field instruction inside the paragraph
+    is_toc_link: bool = False  # hyperlink to a _Toc bookmark
+    size_trace_failed: bool = False  # font-size cascade found nothing (CB5)
+
+
+def _read_document_records(
+    doc,
+    resolver: NumberingResolver,
+    styles_outline: dict,
+    drawing_context: DrawingExtractionContext,
+    parse_warnings: dict | None,
+    *,
+    style_attributes=None,
 ) -> list:
+    """Single read pass over the document body (spec §3.1 read step).
+
+    Shared by BOTH assembly modes, and physically unrepeatable: the numbering
+    resolver is stateful and the drawing/table extractors export asset bytes,
+    so this pass must run exactly once per parse. Every resolver/extractor
+    side effect below keeps the exact order and trigger conditions of the
+    pre-split loop (characterization-locked):
+
+    - empty paragraphs never call ``resolver.get_label`` (a numbered empty
+      paragraph must not advance counters) and never check the paragraph-level
+      sectPr;
+    - tables reset numbering tracking before extraction, again when skipped
+      as empty, and after emission;
+    - the oversize-heading policy (soft-break split / body demotion) applies
+      here so its warning counters and stderr notices fire per document order.
+
+    ``style_attributes`` (a ``smart_heading.features.StyleAttributes``) turns
+    on collection of the smart-only physical features; ``None`` skips them.
     """
-    Extract heading-scoped text blocks from a DOCX file.
+    records: list[ParagraphRecord] = []
+    ns = {
+        "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+        "wp": "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+        "m": "http://schemas.openxmlformats.org/officeDocument/2006/math",
+    }
+    if style_attributes is not None:
+        from lightrag.parser.docx.smart_heading.features import (
+            extract_paragraph_physical_features,
+            first_line_size_half_points,
+            half_points_to_pt,
+        )
 
-    Uses python-docx with a custom numbering resolver to:
-    1. Capture automatic numbering (list labels)
-    2. Split the document into one block per heading (structural splitting)
-    3. Convert tables to JSON (2D array) and emit them as <table> placeholders
-    4. Preserve superscript/subscript formatting with <sup>/<sub> markup
-
-    Block sizing — long-block anchor splitting, table row splitting, and
-    small-block merging — is intentionally NOT done here; it is the downstream
-    paragraph-semantic chunker's responsibility. Blocks emitted here may
-    therefore be arbitrarily large.
-
-    Args:
-        file_path: Path to the DOCX file
-        parse_warnings: Optional out-dict that this function mutates with
-            non-fatal warnings observed during parsing. Currently used for
-            ``missing_paraid_count`` — incremented once per body-level
-            paragraph (heading or text) that lacks a ``w14:paraId`` and once
-            per table whose every cell lacks one. Callers (the LightRAG
-            adapter / debug CLI) read this to surface a one-line warning per
-            document instead of crashing.
-        parse_metadata: Optional out-dict that this function mutates with
-            document-level metadata derived during parsing. Currently used
-            for ``first_heading`` — the text of the first heading encountered
-            in document order (regardless of level). Used by the LightRAG
-            adapter to populate ``meta.doc_title`` in ``.blocks.jsonl``.
-
-    Returns:
-        List of block dictionaries with heading, content, type, and metadata
-    """
-    try:
-        doc = Document(file_path)
-    except PackageNotFoundError as exc:
-        # python-docx surfaces a misleading "Package not found at '...'" for any
-        # file it cannot open as a ZIP/OOXML package — including files that
-        # exist but are corrupt or a different format wearing a .docx extension.
-        # Diagnose the real cause from the magic bytes and raise a DocxContentError
-        # (a ValueError) so the pipeline's per-document handler marks just this
-        # document FAILED with an accurate, actionable message.
-        details, solution = _diagnose_invalid_docx(file_path)
-        raise DocxContentError(
-            format_error("File is not a valid DOCX document", details, solution)
-        ) from exc
-    resolver = NumberingResolver(file_path)
-    styles_outline = parse_styles_outline_levels(file_path)
-
-    blocks = []
-    current_heading = "Preface/Uncategorized"
-    current_heading_level = 1  # Default level for "Preface/Uncategorized"
-    current_heading_stack = {}  # {level: heading_text} - Use dict to correctly track heading hierarchy
-    current_parent_headings = []  # Parent headings for current block
-    current_paragraphs = []  # Track paragraphs with metadata for splitting
-    first_heading_recorded = (
-        False  # Track whether the document's first heading has been captured
-    )
-
-    # Iterate through document body elements (paragraphs and tables)
     body = doc._element.body
 
     for element in body:
@@ -679,32 +694,27 @@ def extract_docx_blocks(
 
         if tag == "sectPr":  # Document-level section break
             resolver.reset_tracking_state()
+            records.append(ParagraphRecord(kind="section_break"))
             continue
 
         if tag == "p":  # Paragraph
-            # Get paragraph text with superscript/subscript markup and equations
-            para_text = ""
-            ns = {
-                "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
-                "wp": "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
-                "m": "http://schemas.openxmlformats.org/officeDocument/2006/math",
-            }
             para_text = extract_paragraph_content(
                 element,
                 ns,
                 drawing_context=drawing_context,
             )
-
             para_text = para_text.strip()
             if not para_text:
+                records.append(ParagraphRecord(kind="empty_para"))
                 continue
 
             # Get numbering label using our resolver
             label = resolver.get_label(element)
             full_text = f"{label} {para_text}".strip() if label else para_text
 
-            # Check if this is a heading using the new function
             outline_level = get_heading_level(element, styles_outline)
+            outline_level_raw = outline_level
+            full_text_raw = full_text
 
             # A "heading" longer than MAX_HEADING_LENGTH is not a real heading.
             # The common cause (WPS/Word): the author set an outline level on a
@@ -744,100 +754,36 @@ def extract_docx_blocks(
                         file=sys.stderr,
                     )
 
-            if outline_level is not None:
-                # This is a heading (outline level 0-8)
-                # Convert 0-based to 1-based level
-                level = outline_level + 1
-
-                # Extract paraId for this heading
-                heading_para_id = extract_para_id(element)
-                if parse_warnings is not None and not heading_para_id:
-                    parse_warnings["missing_paraid_count"] = (
-                        parse_warnings.get("missing_paraid_count", 0) + 1
-                    )
-
-                # Validate heading length
-                validate_heading_length(full_text, heading_para_id)
-
-                # Truncate heading if needed before storing
-                truncated_text = truncate_heading(full_text, heading_para_id)
-                clean_heading_text = strip_heading_markdown_prefix(truncated_text)
-
-                # Record the document's first heading (any level) for meta.doc_title.
-                if not first_heading_recorded:
-                    if parse_metadata is not None:
-                        parse_metadata["first_heading"] = clean_heading_text
-                    first_heading_recorded = True
-
-                # Every recognized heading starts its own block. Always flush the
-                # accumulated paragraphs so a heading with no body becomes a
-                # standalone block whose content is just the heading text,
-                # instead of being folded into the next heading's block.
-                if current_paragraphs:
-                    _flush_current_block(
-                        blocks,
-                        current_heading,
-                        current_paragraphs,
-                        current_parent_headings,
-                        current_heading_level,
-                    )
-
-                    # Reset for new block
-                    current_paragraphs = []
-
-                # Add heading to current_paragraphs. The content line gets
-                # a markdown ``#`` prefix (capped at 6) via
-                # render_heading_line; ``clean_heading_text`` is kept
-                # for the heading field / stack / parent_headings below.
-                current_paragraphs.append(
-                    {
-                        "text": render_heading_line(level, truncated_text),
-                        "para_id": heading_para_id,
-                        "is_table": False,
-                    }
+            para_id = extract_para_id(element)
+            if parse_warnings is not None and not para_id:
+                parse_warnings["missing_paraid_count"] = (
+                    parse_warnings.get("missing_paraid_count", 0) + 1
                 )
 
-                # Update current_heading and parent_headings for the FIRST heading in a block
-                # (when current_paragraphs just had this heading added as its first element)
-                if len(current_paragraphs) == 1:
-                    current_heading = clean_heading_text
-                    current_heading_level = level  # Only set level when setting heading
-                    # Parent headings = all headings from levels strictly less than current level
-                    # Sort by level to maintain hierarchy order
-                    current_parent_headings = [
-                        current_heading_stack[lvl]
-                        for lvl in sorted(current_heading_stack.keys())
-                        if lvl < level
-                    ]
+            rec = ParagraphRecord(
+                kind="para",
+                text=full_text,
+                para_id=para_id,
+                outline_level=outline_level,
+                demoted_body_text=demoted_body_text,
+            )
 
-                # Update heading stack: remove current level and all lower levels, then add current
-                current_heading_stack = {
-                    k: v for k, v in current_heading_stack.items() if k < level
-                }
-                current_heading_stack[level] = clean_heading_text
-
-                # Carry the body text that followed a soft break in an over-long
-                # heading paragraph as a regular body paragraph in the same block.
-                if demoted_body_text:
-                    current_paragraphs.append(
-                        {
-                            "text": demoted_body_text,
-                            "para_id": heading_para_id,
-                            "is_table": False,
-                        }
-                    )
-            else:
-                # Regular paragraph content
-                para_id = extract_para_id(element)
-                if parse_warnings is not None and not para_id:
-                    parse_warnings["missing_paraid_count"] = (
-                        parse_warnings.get("missing_paraid_count", 0) + 1
-                    )
-
-                # Store paragraph with metadata for potential splitting
-                current_paragraphs.append(
-                    {"text": full_text, "para_id": para_id, "is_table": False}
+            if style_attributes is not None:
+                phys = extract_paragraph_physical_features(element, style_attributes)
+                rec.full_text_raw = full_text_raw
+                rec.label = label or ""
+                rec.outline_level_raw = outline_level_raw
+                rec.style_id = phys.style_id
+                rec.font_size_pt = phys.font_size_pt
+                rec.first_line_font_size_pt = half_points_to_pt(
+                    first_line_size_half_points(phys.run_features)
                 )
+                rec.all_bold = phys.all_bold
+                rec.alignment = phys.alignment
+                rec.page_break_before = phys.page_break_before
+                rec.is_toc_field = phys.is_toc_field
+                rec.is_toc_link = phys.is_toc_link
+                rec.size_trace_failed = phys.size_trace_failed
 
             # Check for paragraph-level section break (after processing paragraph)
             # sectPr in pPr means this paragraph ends a section
@@ -851,6 +797,9 @@ def extract_docx_blocks(
                 if sectPr is not None:
                     # Section break after this paragraph - reset tracking
                     resolver.reset_tracking_state()
+                    rec.ends_section = True
+
+            records.append(rec)
 
         elif tag == "tbl":  # Table
             # Reset numbering tracking before table (table start boundary)
@@ -877,6 +826,7 @@ def extract_docx_blocks(
             # content and a useless IRTable would appear in tables.json.
             if _is_table_empty(table_rows):
                 resolver.reset_tracking_state()
+                records.append(ParagraphRecord(kind="empty_table"))
                 continue
 
             # Count tables whose cells carry no w14:paraId. Legacy / non-Word
@@ -905,20 +855,141 @@ def extract_docx_blocks(
             # table row splitting is the downstream chunker's responsibility.
             # Use first valid paraId from table, and last valid paraId (from
             # para_ids_end) for uuid_end.
-            table_para_id = find_first_valid_para_id(para_ids)
-            table_para_id_end = find_last_valid_para_id(para_ids_end)
-            current_paragraphs.append(
-                {
-                    "text": f"<table>{table_json}</table>",
-                    "para_id": table_para_id,
-                    "para_id_end": table_para_id_end,  # Store end paraId for uuid_end calculation
-                    "is_table": True,
-                    "_table_header": header_rows_or_none,
-                }
+            records.append(
+                ParagraphRecord(
+                    kind="table",
+                    text=f"<table>{table_json}</table>",
+                    para_id=find_first_valid_para_id(para_ids),
+                    para_id_end=find_last_valid_para_id(para_ids_end),
+                    table_header_rows=header_rows_or_none,
+                )
             )
 
             # Reset numbering tracking after table (table end boundary)
             resolver.reset_tracking_state()
+
+    return records
+
+
+def _assemble_blocks_legacy(
+    records: list,
+    parse_warnings: dict | None,
+    parse_metadata: dict | None,
+) -> list:
+    """Assemble blocks from records exactly as the pre-split loop did.
+
+    This is the smart-off (baseline) assembly step: the block-building half of
+    the original single loop, moved verbatim with lxml locals replaced by
+    record fields. Behavior is characterization-locked — do not "improve" it.
+    """
+    blocks = []
+    current_heading = "Preface/Uncategorized"
+    current_heading_level = 1  # Default level for "Preface/Uncategorized"
+    current_heading_stack = {}  # {level: heading_text} - Use dict to correctly track heading hierarchy
+    current_parent_headings = []  # Parent headings for current block
+    current_paragraphs = []  # Track paragraphs with metadata for splitting
+    first_heading_recorded = (
+        False  # Track whether the document's first heading has been captured
+    )
+
+    for rec in records:
+        if rec.kind in ("empty_para", "empty_table", "section_break"):
+            continue
+
+        if rec.kind == "table":
+            current_paragraphs.append(
+                {
+                    "text": rec.text,
+                    "para_id": rec.para_id,
+                    "para_id_end": rec.para_id_end,  # Store end paraId for uuid_end calculation
+                    "is_table": True,
+                    "_table_header": rec.table_header_rows,
+                }
+            )
+            continue
+
+        # rec.kind == "para"
+        if rec.outline_level is not None:
+            # This is a heading (outline level 0-8)
+            # Convert 0-based to 1-based level
+            level = rec.outline_level + 1
+            heading_para_id = rec.para_id
+
+            # Validate heading length
+            validate_heading_length(rec.text, heading_para_id)
+
+            # Truncate heading if needed before storing
+            truncated_text = truncate_heading(rec.text, heading_para_id)
+            clean_heading_text = strip_heading_markdown_prefix(truncated_text)
+
+            # Record the document's first heading (any level) for meta.doc_title.
+            if not first_heading_recorded:
+                if parse_metadata is not None:
+                    parse_metadata["first_heading"] = clean_heading_text
+                first_heading_recorded = True
+
+            # Every recognized heading starts its own block. Always flush the
+            # accumulated paragraphs so a heading with no body becomes a
+            # standalone block whose content is just the heading text,
+            # instead of being folded into the next heading's block.
+            if current_paragraphs:
+                _flush_current_block(
+                    blocks,
+                    current_heading,
+                    current_paragraphs,
+                    current_parent_headings,
+                    current_heading_level,
+                )
+
+                # Reset for new block
+                current_paragraphs = []
+
+            # Add heading to current_paragraphs. The content line gets
+            # a markdown ``#`` prefix (capped at 6) via
+            # render_heading_line; ``clean_heading_text`` is kept
+            # for the heading field / stack / parent_headings below.
+            current_paragraphs.append(
+                {
+                    "text": render_heading_line(level, truncated_text),
+                    "para_id": heading_para_id,
+                    "is_table": False,
+                }
+            )
+
+            # Update current_heading and parent_headings for the FIRST heading in a block
+            # (when current_paragraphs just had this heading added as its first element)
+            if len(current_paragraphs) == 1:
+                current_heading = clean_heading_text
+                current_heading_level = level  # Only set level when setting heading
+                # Parent headings = all headings from levels strictly less than current level
+                # Sort by level to maintain hierarchy order
+                current_parent_headings = [
+                    current_heading_stack[lvl]
+                    for lvl in sorted(current_heading_stack.keys())
+                    if lvl < level
+                ]
+
+            # Update heading stack: remove current level and all lower levels, then add current
+            current_heading_stack = {
+                k: v for k, v in current_heading_stack.items() if k < level
+            }
+            current_heading_stack[level] = clean_heading_text
+
+            # Carry the body text that followed a soft break in an over-long
+            # heading paragraph as a regular body paragraph in the same block.
+            if rec.demoted_body_text:
+                current_paragraphs.append(
+                    {
+                        "text": rec.demoted_body_text,
+                        "para_id": heading_para_id,
+                        "is_table": False,
+                    }
+                )
+        else:
+            # Regular paragraph content
+            current_paragraphs.append(
+                {"text": rec.text, "para_id": rec.para_id, "is_table": False}
+            )
 
     # Save final block
     _flush_current_block(
@@ -930,3 +1001,97 @@ def extract_docx_blocks(
     )
 
     return blocks
+
+
+def extract_docx_blocks(
+    file_path: str,
+    drawing_context: DrawingExtractionContext = None,
+    parse_warnings: dict | None = None,
+    parse_metadata: dict | None = None,
+    *,
+    smart_heading_runtime=None,
+) -> list:
+    """
+    Extract heading-scoped text blocks from a DOCX file.
+
+    Uses python-docx with a custom numbering resolver to:
+    1. Capture automatic numbering (list labels)
+    2. Split the document into one block per heading (structural splitting)
+    3. Convert tables to JSON (2D array) and emit them as <table> placeholders
+    4. Preserve superscript/subscript formatting with <sup>/<sub> markup
+
+    Block sizing — long-block anchor splitting, table row splitting, and
+    small-block merging — is intentionally NOT done here; it is the downstream
+    paragraph-semantic chunker's responsibility. Blocks emitted here may
+    therefore be arbitrarily large.
+
+    Structured as a single read pass (``_read_document_records``) shared by
+    both assembly modes, then a mode-specific assembly step; smart-off runs
+    ``_assemble_blocks_legacy`` whose output is characterization-locked to the
+    pre-split behavior.
+
+    Args:
+        file_path: Path to the DOCX file
+        parse_warnings: Optional out-dict that this function mutates with
+            non-fatal warnings observed during parsing. Currently used for
+            ``missing_paraid_count`` — incremented once per body-level
+            paragraph (heading or text) that lacks a ``w14:paraId`` and once
+            per table whose every cell lacks one. Callers (the LightRAG
+            adapter / debug CLI) read this to surface a one-line warning per
+            document instead of crashing.
+        parse_metadata: Optional out-dict that this function mutates with
+            document-level metadata derived during parsing. Currently used
+            for ``first_heading`` — the text of the first heading encountered
+            in document order (regardless of level). Used by the LightRAG
+            adapter to populate ``meta.doc_title`` in ``.blocks.jsonl``.
+        smart_heading_runtime: Optional ``NativeExtractRuntime``. When its
+            engine params enable ``smart_heading``, the read pass collects the
+            physical features the smart algorithm consumes. (The smart
+            assembly itself lands with the algorithm commits; until then the
+            output is identical to baseline.)
+
+    Returns:
+        List of block dictionaries with heading, content, type, and metadata
+    """
+    try:
+        doc = Document(file_path)
+    except PackageNotFoundError as exc:
+        # python-docx surfaces a misleading "Package not found at '...'" for any
+        # file it cannot open as a ZIP/OOXML package — including files that
+        # exist but are corrupt or a different format wearing a .docx extension.
+        # Diagnose the real cause from the magic bytes and raise a DocxContentError
+        # (a ValueError) so the pipeline's per-document handler marks just this
+        # document FAILED with an accurate, actionable message.
+        details, solution = _diagnose_invalid_docx(file_path)
+        raise DocxContentError(
+            format_error("File is not a valid DOCX document", details, solution)
+        ) from exc
+    resolver = NumberingResolver(file_path)
+    styles_outline = parse_styles_outline_levels(file_path)
+
+    smart_enabled = bool(
+        smart_heading_runtime is not None
+        and getattr(smart_heading_runtime, "engine_params", None)
+        and smart_heading_runtime.engine_params.get("smart_heading")
+    )
+
+    style_attributes = None
+    if smart_enabled:
+        # Function-local import: the smart-off path must stay free of the
+        # smart_heading package (and its optional spaCy dependency).
+        from lightrag.parser.docx.smart_heading.features import (
+            parse_styles_attributes,
+        )
+
+        style_attributes = parse_styles_attributes(file_path)
+
+    records = _read_document_records(
+        doc,
+        resolver,
+        styles_outline,
+        drawing_context,
+        parse_warnings,
+        style_attributes=style_attributes,
+    )
+
+    return _assemble_blocks_legacy(records, parse_warnings, parse_metadata)
