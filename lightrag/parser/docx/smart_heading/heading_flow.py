@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lightrag.constants import (
+    DEFAULT_DOCX_SMART_CB2_BODY_RATIO,
+    DEFAULT_DOCX_SMART_CB2_OUTLINE_RATIO,
     DEFAULT_DOCX_SMART_CONFIDENCE_RATIO,
     DEFAULT_DOCX_SMART_DENSITY_MAX,
     DEFAULT_DOCX_SMART_HEADING_MAX_CHARS,
@@ -946,3 +948,445 @@ def anchor_outline_levels(
             d.anchored = True
         pos = window_end
     return True
+
+
+# ---------------------------------------------------------------------------
+# §2.2.7 — heading merge and strong-body demotion sweep
+# ---------------------------------------------------------------------------
+
+_MERGE_MAX_LINES = 4
+
+
+def _is_cjk_char(ch: str) -> bool:
+    return "一" <= ch <= "鿿"
+
+
+def _join_heading_texts(left: str, right: str) -> str:
+    """CJK-aware join: no space between CJK boundaries, a space otherwise."""
+    if left and right and _is_cjk_char(left[-1]) and _is_cjk_char(right[0]):
+        return left + right
+    return f"{left} {right}"
+
+
+def merge_split_headings(
+    decisions: list[HeadingDecision],
+    records: Sequence[Any],
+    *,
+    warnings: dict | None = None,
+) -> list[HeadingDecision]:
+    """§2.2.7: re-join headings the author split for line-spacing looks.
+
+    Adjacent same-level headings with the same font size (bold ignored)
+    merge — "adjacent" tolerates ONE empty paragraph between them; a
+    numbered heading may only START a merge (never be absorbed); the merged
+    text (soft-break lines + paragraph splits) is capped at 4 lines.
+    Returns the compacted decision list (absorbed members removed).
+    """
+    out: list[HeadingDecision] = []
+    pos = 0
+    while pos < len(decisions):
+        cur = decisions[pos]
+        if not cur.is_heading or cur.is_title_block:
+            out.append(cur)
+            pos += 1
+            continue
+        lines = cur.text.count("\n") + 1
+        merged_members = [cur.record_index]
+        k = pos + 1
+        while k < len(decisions):
+            nxt = decisions[k]
+            if not nxt.is_heading or nxt.is_title_block:
+                break
+            if nxt.numbering is not None:
+                break  # a numbered heading only ever starts a merge
+            if nxt.level != cur.level or nxt.font_size_pt != cur.font_size_pt:
+                break
+            # Adjacency: between the two records only empty paragraphs, at
+            # most one.
+            between = records[merged_members[-1] + 1 : nxt.record_index]
+            if len(between) > 1 or any(r.kind != "empty_para" for r in between):
+                break
+            nxt_lines = nxt.text.count("\n") + 1
+            if lines + nxt_lines > _MERGE_MAX_LINES:
+                break
+            cur.text = _join_heading_texts(cur.text, nxt.text)
+            lines += nxt_lines
+            merged_members.append(nxt.record_index)
+            cur.note("heading_merge")
+            if warnings is not None:
+                warnings["smart_heading_merges"] = (
+                    warnings.get("smart_heading_merges", 0) + 1
+                )
+            k += 1
+        if len(merged_members) > 1:
+            cur.member_indices = tuple(merged_members)
+        out.append(cur)
+        pos = k if k > pos + 1 else pos + 1
+    return out
+
+
+def demote_strong_body_headings(
+    decisions: list[HeadingDecision],
+    *,
+    strong_body: Callable[[str], str | None] | None = None,
+    warnings: dict | None = None,
+) -> None:
+    """§2.2.7 post-merge sweep: every remaining heading is re-checked for
+    strong-body features; hits demote to body. A numbered hit propagates the
+    demotion to its whole same-series group unless CB2 trips (fewer than 20%
+    of the group hit, or ≥50% of the group carries a physical outline) — a
+    tripped breaker demotes only the hits themselves, with a warning."""
+    strong_body = strong_body or guardrails.strong_body_reason
+    body_ratio = _env_float(
+        "DOCX_SMART_CB2_BODY_RATIO", DEFAULT_DOCX_SMART_CB2_BODY_RATIO
+    )
+    outline_ratio = _env_float(
+        "DOCX_SMART_CB2_OUTLINE_RATIO", DEFAULT_DOCX_SMART_CB2_OUTLINE_RATIO
+    )
+
+    hits: set[int] = set()
+    for pos, d in enumerate(decisions):
+        if not d.is_heading or d.is_title_block:
+            continue
+        reason = strong_body(d.text)
+        if reason is not None:
+            hits.add(pos)
+            d.note(reason)
+
+    demote: set[int] = set(hits)
+    handled_groups: set[int] = set()
+    for pos in sorted(hits):
+        d = decisions[pos]
+        if d.numbering is None:
+            continue
+        group = _collect_series_group_containing(decisions, pos)
+        gid = min(group)
+        if gid in handled_groups:
+            continue
+        handled_groups.add(gid)
+        group_hits = [g for g in group if g in hits]
+        hit_share = len(group_hits) / len(group)
+        outlined_share = sum(
+            1 for g in group if decisions[g].outline_level is not None
+        ) / len(group)
+        if hit_share < body_ratio or outlined_share >= outline_ratio:
+            if warnings is not None:
+                warnings["smart_cb2_propagation_stopped"] = (
+                    warnings.get("smart_cb2_propagation_stopped", 0) + 1
+                )
+            logger.warning(
+                "[smart_heading] CB2: demotion NOT propagated to a numbering "
+                "series (hit share %.0f%%, outlined share %.0f%%)",
+                hit_share * 100,
+                outlined_share * 100,
+            )
+            continue
+        demote.update(group)
+
+    for pos in demote:
+        d = decisions[pos]
+        d.is_heading = False
+        d.use_raw_text = True
+        d.note("strong_body_demoted")
+        if warnings is not None:
+            warnings["smart_strong_body_demotions"] = (
+                warnings.get("smart_strong_body_demotions", 0) + 1
+            )
+
+
+def _collect_series_group_containing(
+    decisions: list[HeadingDecision], pos: int
+) -> list[int]:
+    """The full open-interval group that contains position ``pos``."""
+    for group in _all_series_groups(decisions):
+        if pos in group:
+            return group
+    return [pos]
+
+
+# ---------------------------------------------------------------------------
+# §2.2.8 — numbering skeleton correction, smoothing, clamping
+# ---------------------------------------------------------------------------
+
+#: Cross-class unit hierarchy for nesting-evidence edges (legal documents:
+#: 章 holds 条 even though 条 numbering runs through chapters).
+_GLOBAL_UNIT_ORDER = {
+    "篇": 0,
+    "部": 0,
+    "编": 0,
+    "卷": 0,
+    "章": 1,
+    "节": 2,
+    "条": 3,
+    "款": 4,
+    "项": 5,
+    "volume": 0,
+    "part": 0,
+    "chapter": 1,
+    "section": 2,
+}
+
+
+@dataclass
+class _SkeletonNode:
+    key: tuple
+    positions: list[int]  # positions into the decisions list
+    fixed: bool = False
+    snapshot: int = 1
+
+    @property
+    def first_pos(self) -> int:
+        return self.positions[0]
+
+
+def _habitual_shallower(a: _SkeletonNode, b: _SkeletonNode, decisions) -> bool:
+    """Whether class ``a`` habitually sits shallower than ``b``."""
+    from .style_key import STYLE_KEY_PRIORITY
+
+    ca = decisions[a.first_pos].numbering
+    cb = decisions[b.first_pos].numbering
+    if ca.style_key == MULTI_LEVEL_NUM and cb.style_key == MULTI_LEVEL_NUM:
+        return (ca.raw_level or 0) < (cb.raw_level or 0)
+    ua = _GLOBAL_UNIT_ORDER.get(ca.unit) if ca.unit else None
+    ub = _GLOBAL_UNIT_ORDER.get(cb.unit) if cb.unit else None
+    if ua is not None and ub is not None and ua != ub:
+        return ua < ub
+    return STYLE_KEY_PRIORITY[ca.style_key] < STYLE_KEY_PRIORITY[cb.style_key]
+
+
+def _nesting_evidence(
+    a: _SkeletonNode, b: _SkeletonNode, decisions: list[HeadingDecision]
+) -> bool:
+    """All-three nesting evidence for edge a→b (§2.2.8)."""
+    a_pos = sorted(a.positions)
+    b_pos = sorted(b.positions)
+    if len(a_pos) < 2:
+        return False
+    # (iii) no counter-example: a b member before the first a member is an
+    # orphan.
+    if b_pos[0] < a_pos[0]:
+        return False
+    # (i) alternating containment: every a scope holds ≥1 b member.
+    scopes: list[tuple[int, float, list[int]]] = []
+    for idx, start in enumerate(a_pos):
+        end = a_pos[idx + 1] if idx + 1 < len(a_pos) else float("inf")
+        inside = [p for p in b_pos if start < p < end]
+        if not inside:
+            return False
+        scopes.append((start, end, inside))
+    # (ii) ordinal shape, any one of:
+    ca = decisions[a.first_pos].numbering
+    cb = decisions[b.first_pos].numbering
+    # (ii-a) b ordinals reset/start inside every a scope
+    resets = all(
+        decisions[inside[0]].numbering.ordinal == 1 for _s, _e, inside in scopes
+    )
+    if resets:
+        return True
+    # (ii-b) b is MultiLevelNum whose top value links to a's ordinal
+    if cb.style_key == MULTI_LEVEL_NUM:
+        links = all(
+            decisions[a_start].numbering.ordinal is not None
+            and {
+                decisions[p].numbering.top_ordinal
+                for p in inside
+                if decisions[p].numbering.top_ordinal is not None
+            }
+            == {decisions[a_start].numbering.ordinal}
+            for a_start, _e, inside in scopes
+        )
+        if links:
+            return True
+    # (ii-c) both carry unit words with a defined strong hierarchy
+    ua = _GLOBAL_UNIT_ORDER.get(ca.unit) if ca.unit else None
+    ub = _GLOBAL_UNIT_ORDER.get(cb.unit) if cb.unit else None
+    return ua is not None and ub is not None and ua < ub
+
+
+def correct_numbering_skeleton(
+    decisions: list[HeadingDecision], *, warnings: dict | None = None
+) -> list[dict]:
+    """§2.2.8 step 1: single-shot skeleton solve over numbering families.
+
+    Nodes: MultiLevelNum gets ONE node per raw level (document-wide); every
+    other styleKey gets one node per open-interval series. A node holding an
+    anchored member is FIXED. Edges: MultiLevelNum intrinsic raw k → k+1
+    plus nesting-evidence edges. A cycle abandons the whole correction.
+    Solve once in topological order (ties by first appearance):
+    solved(b) = max(snapshot(b), max(solved(a)+1)); fixed nodes never move
+    (a conflicting demand only warns — anchors out-rank size/evidence).
+    Write-back uses floor semantics (members only ever get DEEPER), and each
+    deepened skeleton heading entrains the unlocked non-skeleton headings
+    behind it that were deeper than its snapshot.
+
+    Returns audit entries [{rule, position, before, after}].
+    """
+    audit: list[dict] = []
+    numbered_positions = [
+        pos
+        for pos, d in enumerate(decisions)
+        if d.is_heading and d.numbering is not None and not d.is_title_block
+    ]
+    if not numbered_positions:
+        return audit
+
+    pre_levels = {pos: decisions[pos].level for pos in range(len(decisions))}
+
+    # --- nodes -------------------------------------------------------------
+    # Grouping is by series_key over the WHOLE sub-document (MultiLevelNum:
+    # one node per raw level) — NOT by open interval: the level inversions
+    # this pass exists to fix are exactly what would shatter interval
+    # grouping into singletons. Mis-grouping safety rests on the all-three
+    # evidence rule below, not on interval walls.
+    nodes: list[_SkeletonNode] = []
+    node_by_key: dict[tuple, _SkeletonNode] = {}
+    mln_by_raw: dict[int, _SkeletonNode] = {}
+    for pos in numbered_positions:
+        cls = decisions[pos].numbering
+        key = cls.series_key()
+        node = node_by_key.get(key)
+        if node is None:
+            node = _SkeletonNode(key=key, positions=[])
+            node_by_key[key] = node
+            nodes.append(node)
+            if cls.style_key == MULTI_LEVEL_NUM and cls.raw_level is not None:
+                mln_by_raw[cls.raw_level] = node
+        node.positions.append(pos)
+
+    for node in nodes:
+        levels = [pre_levels[p] for p in node.positions if pre_levels[p] is not None]
+        if not levels:
+            continue
+        weights: dict[int, int] = {}
+        for lv in levels:
+            weights[lv] = weights.get(lv, 0) + 1
+        top = max(weights.values())
+        node.snapshot = min(lv for lv, w in weights.items() if w == top)
+        node.fixed = any(decisions[p].anchored for p in node.positions)
+
+    # --- edges -------------------------------------------------------------
+    index_of = {id(n): i for i, n in enumerate(nodes)}
+    edges: dict[int, set[int]] = {i: set() for i in range(len(nodes))}
+    raws = sorted(mln_by_raw)
+    for raw in raws:
+        if raw + 1 in mln_by_raw:
+            edges[index_of[id(mln_by_raw[raw])]].add(index_of[id(mln_by_raw[raw + 1])])
+    for i, a in enumerate(nodes):
+        for j, b in enumerate(nodes):
+            if i == j or j in edges[i]:
+                continue
+            if not _habitual_shallower(a, b, decisions):
+                continue
+            if _nesting_evidence(a, b, decisions):
+                edges[i].add(j)
+
+    # --- cycle check + topological order ------------------------------------
+    indeg = {i: 0 for i in range(len(nodes))}
+    for i, outs in edges.items():
+        for j in outs:
+            indeg[j] += 1
+    ready = sorted(
+        (i for i in indeg if indeg[i] == 0), key=lambda i: nodes[i].first_pos
+    )
+    order: list[int] = []
+    while ready:
+        i = ready.pop(0)
+        order.append(i)
+        for j in sorted(edges[i], key=lambda j: nodes[j].first_pos):
+            indeg[j] -= 1
+            if indeg[j] == 0:
+                ready.append(j)
+        ready.sort(key=lambda i: nodes[i].first_pos)
+    if len(order) != len(nodes):
+        if warnings is not None:
+            warnings["smart_skeleton_cycle_abandoned"] = (
+                warnings.get("smart_skeleton_cycle_abandoned", 0) + 1
+            )
+        logger.warning(
+            "[smart_heading] numbering skeleton has contradictory evidence "
+            "(cycle); correction abandoned for this sub-document"
+        )
+        return audit
+
+    # --- solve --------------------------------------------------------------
+    solved: dict[int, int] = {}
+    preds: dict[int, list[int]] = {i: [] for i in range(len(nodes))}
+    for i, outs in edges.items():
+        for j in outs:
+            preds[j].append(i)
+    for i in order:
+        node = nodes[i]
+        demanded = max((solved[p] + 1 for p in preds[i]), default=None)
+        if node.fixed:
+            solved[i] = node.snapshot
+            if demanded is not None and demanded > node.snapshot:
+                if warnings is not None:
+                    warnings["smart_skeleton_anchor_conflict"] = (
+                        warnings.get("smart_skeleton_anchor_conflict", 0) + 1
+                    )
+        else:
+            solved[i] = max(node.snapshot, demanded or 0)
+
+    # --- write-back with floor semantics + entrainment ----------------------
+    skeleton_positions = {p for n in nodes for p in n.positions}
+    for i in order:
+        node = nodes[i]
+        if node.fixed:
+            continue
+        for p in sorted(node.positions):
+            d = decisions[p]
+            snap_member = pre_levels[p] if pre_levels[p] is not None else node.snapshot
+            final = max(snap_member, solved[i])
+            delta = final - snap_member
+            if final != d.level:
+                audit.append(
+                    {
+                        "rule": "skeleton_correct",
+                        "position": p,
+                        "before": d.level,
+                        "after": final,
+                    }
+                )
+                d.level = final
+                d.note("skeleton_correct")
+            # Entrainment: unlocked, non-skeleton headings behind this member
+            # that were deeper than its SNAPSHOT follow the push down.
+            if delta > 0:
+                for k in range(p + 1, len(decisions)):
+                    e = decisions[k]
+                    if not e.is_heading:
+                        continue
+                    if k in skeleton_positions or e.anchored or e.is_title_block:
+                        break
+                    if pre_levels[k] is not None and pre_levels[k] > (
+                        pre_levels[p] or 0
+                    ):
+                        audit.append(
+                            {
+                                "rule": "skeleton_entrain",
+                                "position": k,
+                                "before": e.level,
+                                "after": pre_levels[k] + delta,
+                            }
+                        )
+                        e.level = pre_levels[k] + delta
+                        e.note("skeleton_entrain")
+                    else:
+                        break
+    return audit
+
+
+def clamp_deep_levels(
+    decisions: list[HeadingDecision], *, warnings: dict | None = None
+) -> None:
+    """§2.2.8 step 3: headings deeper than level 9 demote to body (no
+    clamping-to-9 — that would break same-series level equality)."""
+    for d in decisions:
+        if d.is_heading and not d.is_title_block and (d.level or 0) > 9:
+            d.is_heading = False
+            d.use_raw_text = True
+            d.note("clamp_gt9_demoted")
+            if warnings is not None:
+                warnings["smart_clamp_demotions"] = (
+                    warnings.get("smart_clamp_demotions", 0) + 1
+                )
